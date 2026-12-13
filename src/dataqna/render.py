@@ -236,7 +236,7 @@ def cohost_page(room, error=None, name=""):
 <span class="grow">{BRAND}</span>{THEME_TOGGLE}</div>
 <header class="page-head"><div><h1>Co-host access</h1>
 <p class="page-desc">Enter the passcode the host gave you. It lets you run
-{html.escape(room.get("title") or "this session")} — its questions, settings,
+{html.escape(room.get("title") or "this session")}: its questions, settings,
 and presentation mode. No account needed.</p></div></header>
 <form method="POST" action="{action}" class="panel"><div class="panel-body stack">
   {message}

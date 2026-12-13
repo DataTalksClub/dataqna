@@ -236,7 +236,7 @@
       el.emptyTitle.textContent = answeredTab ? "Nothing answered yet" : "No questions yet";
       el.emptyBody.textContent = answeredTab
         ? "Questions move here once the host answers them."
-        : "Ask the first one — it only takes a moment.";
+        : "Ask the first one. It only takes a moment.";
     }
 
     el.list.textContent = "";
@@ -318,7 +318,7 @@
     if (lost) {
       el.banner.hidden = false;
       el.banner.className = "banner warn";
-      el.banner.textContent = "Connection lost — retrying…";
+      el.banner.textContent = "Connection lost. Retrying…";
     } else if (CONFIG.state === "open") {
       el.banner.hidden = !CONFIG.banner;
       el.banner.className = "banner";
@@ -438,7 +438,7 @@
     if (over && !state.saidOver) {
       state.saidOver = true;
       el.limitLive.textContent =
-        "Over the " + limit + " character limit — shorten your question to send it.";
+        "Over the " + limit + " character limit. Shorten your question to send it.";
     } else if (!over) {
       state.saidOver = false;
     }

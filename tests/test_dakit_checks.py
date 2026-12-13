@@ -1,6 +1,6 @@
 """Dakit's own checkers, run where the app lives, so CI fails on drift.
 
-All four tools are vendored from dakit into src/web/dakit/ by `make dakit`
+All five tools are vendored from dakit into src/web/dakit/ by `make dakit`
 (dakit's sync.mjs), so each rule here is whatever dakit's is:
 
 - the vendored files still match dakit.lock.json byte for byte, so a hand
@@ -12,9 +12,13 @@ All four tools are vendored from dakit into src/web/dakit/ by `make dakit`
 - spacing on the 4px grid and type on the --dk-text-* scale. The baseline
   (tests/scale-baseline.json) is empty and may only shrink, so any new
   violation fails;
+- no UI slop: no em dashes in UI copy, no references to removed dakit
+  tokens, no redundant Semantics/Methodology headings. The vendored kit
+  itself is exempt by path, so the checker's own token map is not flagged;
 - the pages the server renders carry no style="" attributes, and their own
-  <style> blocks pass the same three checkers, so Python templates cannot
-  slip values past them.
+  <style> blocks pass the same checkers, so Python templates cannot slip
+  values past them. Rendered markup also passes check-slop, so template
+  copy cannot reintroduce an em dash the static files just lost.
 """
 
 import pathlib
@@ -51,6 +55,10 @@ def test_spacing_and_type_stay_on_the_scales():
     _run(KIT / "check-scale.mjs", "--baseline", ROOT / "tests" / "scale-baseline.json", WEB)
 
 
+def test_no_slop():
+    _run(KIT / "check-slop.mjs", "--ignore", KIT, WEB)
+
+
 def _rendered_pages():
     """Every page the server renders, as HTML, with representative data."""
     from dataqna import render
@@ -79,10 +87,12 @@ def test_rendered_pages_carry_no_inline_styles():
 
 
 def test_rendered_pages_pass_the_checkers(tmp_path):
-    """The rendered pages' own <style> blocks go through the same three
-    checkers as the stylesheets, so a template cannot bypass them."""
+    """The rendered pages' own <style> blocks go through the same checkers
+    as the stylesheets, and their markup goes through check-slop, so a
+    template cannot bypass them."""
     for name, body in _rendered_pages().items():
         (tmp_path / f"{name}.html").write_text(body)
     _run(KIT / "check-borders.mjs", tmp_path)
     _run(KIT / "check-colors.mjs", tmp_path)
     _run(KIT / "check-scale.mjs", tmp_path)
+    _run(KIT / "check-slop.mjs", tmp_path)

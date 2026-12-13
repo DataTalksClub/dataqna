@@ -239,7 +239,7 @@
         var box = $("key-reveal");
         box.hidden = false;
         box.className = "banner warn mono";
-        box.textContent = key.key + "  — copy it now, it is not shown again";
+        box.textContent = key.key + ": copy it now, it is not shown again";
         $("key-name").value = "";
         loadKeys();
       }).catch(fail);
@@ -296,7 +296,7 @@
       })
     }).then(function (invite) {
       ["cohost-name", "cohost-passcode"].forEach(function (id) { $(id).value = ""; });
-      toast("Invite created — passcode " + invite.passcode);
+      toast("Invite created. Passcode " + invite.passcode);
       loadCohosts();
     }).catch(fail);
   }
@@ -326,7 +326,7 @@
     var badge = document.createElement("span");
     badge.className = "tag" + (stateTag[0] ? " " + stateTag[0] : "");
     badge.textContent = stateTag[1];
-    sub.append(badge, " ", datum("/r/" + room.slug, true), " — hosted by " + room.owner + " · ");
+    sub.append(badge, " ", datum("/r/" + room.slug, true), ", hosted by " + room.owner + " · ");
     if (room.expires_at) sub.append("closes ", datum(new Date(room.expires_at).toLocaleString()));
     else sub.append("never closes");
     $("room-owner").textContent = "Owner: " + room.owner;
@@ -359,7 +359,7 @@
      here and what causes it, not a generic "nothing". */
   var EMPTY = {
     all: ["No questions yet",
-      "Share the link below — questions appear the moment they are asked."],
+      "Share the link below. Questions appear the moment they are asked."],
     unanswered: ["Everything is answered",
       "A new question lands here the moment it is asked."],
     answered: ["Nothing answered yet",
