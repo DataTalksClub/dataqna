@@ -21,6 +21,8 @@ jobs:
     runs-on: ${{ fromJSON(vars.CI_RUNNER_MODE == 'contabo' && '["self-hosted","contabo"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       # The role trusts two subject claims: the plain one, and the ID-qualified
       # form GitHub sends while the org has immutable subject claims enabled
@@ -33,6 +35,7 @@ jobs:
 
       - uses: aws-actions/setup-sam@v2
         with:
+          version: '1.175.0'
           use-installer: true
 
       - uses: astral-sh/setup-uv@v5
