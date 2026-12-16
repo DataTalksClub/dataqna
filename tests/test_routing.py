@@ -9,7 +9,10 @@ that way once — the page rendered, the form posted, and API Gateway answered
 import pathlib
 import re
 
-from dataqna import render
+import pytest
+
+import public_handler
+from dataqna import render, rooms
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "template.yaml"
@@ -56,3 +59,31 @@ def test_every_rendered_form_posts_to_a_declared_route():
 def test_room_pages_accept_post():
     """The co-host gate lives under /r/, so that route cannot be GET-only."""
     assert accepts_post("/r/tonight/cohost/ivan")
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("trailing_slash", ["", "/"])
+def test_mediagen_room_redirects_to_the_native_series_room(method, trailing_slash):
+    response = public_handler.lambda_handler(
+        {
+            "rawPath": f"/r/production-ai-agents-for-generative-media{trailing_slash}",
+            "requestContext": {"http": {"method": method}},
+            "rawQueryString": "next=https://example.com/",
+        },
+        None,
+    )
+
+    assert response["statusCode"] == 302
+    assert response["headers"]["location"] == (
+        "https://datatalks.club/events/series/qna/d57bdb7e-c833-4609-8766-1796d17e8c89/"
+    )
+    assert response["headers"]["cache-control"] == "no-store"
+
+
+def test_other_rooms_keep_their_own_page(table):
+    rooms.create({"title": "Office hours", "slug": "other-room", "state": "open"}, "alexey@datatalks.club")
+
+    response = public_handler.lambda_handler({"rawPath": "/r/other-room"}, None)
+
+    assert response["statusCode"] == 200
+    assert "Office hours" in response["body"]

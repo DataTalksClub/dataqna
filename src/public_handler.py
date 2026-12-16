@@ -11,6 +11,12 @@ from dataqna.http import HttpError
 
 logging.getLogger().setLevel(logging.INFO)
 
+MIGRATED_ROOM_URLS = {
+    "production-ai-agents-for-generative-media": (
+        "https://datatalks.club/events/series/qna/d57bdb7e-c833-4609-8766-1796d17e8c89/"
+    ),
+}
+
 ASSETS = {
     "dakit/dakit.css",
     "dakit/dialogs.js",
@@ -259,6 +265,9 @@ def lambda_handler(event, _context):
                     if name and "/" not in name:
                         return _serve_cohost(event, identifier, name)
                 return http.response(404, "Not found")
+            migrated_url = MIGRATED_ROOM_URLS.get(identifier)
+            if migrated_url and method in {"GET", "HEAD"}:
+                return http.redirect(migrated_url, headers={"referrer-policy": "no-referrer"})
             return _serve_room(event, identifier)
 
         return render.notice("Not found", "Nothing lives at this address.", status=404)
