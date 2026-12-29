@@ -8,6 +8,7 @@ that way once — the page rendered, the form posted, and API Gateway answered
 
 import pathlib
 import re
+from wsgiref.util import setup_testing_defaults
 
 import pytest
 
@@ -87,3 +88,39 @@ def test_other_rooms_keep_their_own_page(table):
 
     assert response["statusCode"] == 200
     assert "Office hours" in response["body"]
+
+
+@pytest.mark.parametrize(
+    ("role", "method", "request_headers", "cache_control"),
+    [
+        ("public", "GET", {}, None),
+        ("public", "HEAD", {}, None),
+        ("public", "GET", {"HTTP_COOKIE": "session=test"}, "no-store"),
+        ("public", "GET", {"HTTP_AUTHORIZATION": "Bearer test"}, "no-store"),
+        ("public", "POST", {}, "no-store"),
+        ("admin", "GET", {}, "no-store"),
+    ],
+)
+def test_missing_static_asset_cache_policy(role, method, request_headers, cache_control):
+    pytest.importorskip("psycopg")
+    pytest.importorskip("psycopg_pool")
+    from local_runtime.wsgi import application
+
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": "/assets/does-not-exist.css",
+        **request_headers,
+    }
+    setup_testing_defaults(environ)
+    response = {}
+
+    def start_response(status, headers):
+        response.update(status=status, headers={key.lower(): value for key, value in headers})
+
+    body = b"".join(application(role, pool=None)(environ, start_response))
+
+    assert response["status"] == "404 Not Found"
+    assert response["headers"]["content-type"] == "text/plain; charset=utf-8"
+    assert response["headers"].get("cache-control") == cache_control
+    assert "set-cookie" not in response["headers"]
+    assert body == (b"" if method == "HEAD" else b"Not found")

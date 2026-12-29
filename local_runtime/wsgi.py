@@ -88,12 +88,15 @@ def _event(environ, path, method, trusted_proxies):
     }
 
 
-def _emit(start_response, result, public_cacheable, head):
+def _emit(start_response, result, public_cacheable, head, *, anonymous_asset):
     status = result["statusCode"]
     headers = dict(result.get("headers", {}))
     cookies = result.get("cookies", ())
-    if not (public_cacheable and status == 200 and not cookies
-            and headers.get("cache-control", "").startswith("public,")):
+    public_success = (public_cacheable and status == 200 and not cookies
+                      and headers.get("cache-control", "").startswith("public,"))
+    public_asset_miss = (anonymous_asset and status == 404 and not cookies
+                         and not any(name.lower() == "set-cookie" for name in headers))
+    if not (public_success or public_asset_miss):
         headers["cache-control"] = "no-store"
     body = result.get("body", "")
     body = base64.b64decode(body) if result.get("isBase64Encoded") else body.encode("utf-8")
@@ -145,10 +148,13 @@ def application(role, pool, trusted_proxies=()):
         method = environ["REQUEST_METHOD"].upper()
         raw_uri = environ.get("RAW_URI")
         path = raw_uri.split("?", 1)[0] if raw_uri else environ.get("PATH_INFO", "/")
-        cacheable = role == "public" and method in ("GET", "HEAD") and (
-            path.startswith("/assets/") or
-            (path.startswith("/r/") and path.endswith(("/qr.png", "/qr.svg")))
+        public_read = role == "public" and method in ("GET", "HEAD")
+        public_asset = public_read and path.startswith("/assets/")
+        cacheable = public_asset or (
+            public_read and path.startswith("/r/") and path.endswith(("/qr.png", "/qr.svg"))
         )
+        anonymous_asset = (public_asset and "HTTP_COOKIE" not in environ
+                           and "HTTP_AUTHORIZATION" not in environ)
         if not _route(path, method, role):
             result = http.response(404, "Not found")
         else:
@@ -170,7 +176,7 @@ def application(role, pool, trusted_proxies=()):
                 result = http.error_response(error)
             except (psycopg.Error, PoolTimeout):
                 result = _unavailable()
-        return _emit(start_response, result, cacheable, method == "HEAD")
+        return _emit(start_response, result, cacheable, method == "HEAD", anonymous_asset=anonymous_asset)
     return serve
 
 
