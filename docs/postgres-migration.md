@@ -10,10 +10,10 @@ assigned to the other origin.
 | Environment | Public | Admin |
 | --- | --- | --- |
 | `DATAQNA_ROLE` | `public` | `admin` |
-| `DATABASE_URL` | Restricted read/write PostgreSQL login | Read-only PostgreSQL login |
-| `SITE_URL`, `ROOT_ADMIN` | Same canonical HTTPS site and root grant | Same canonical HTTPS site and root grant |
+| `DATABASE_URL` | `dataqna_app`, read-only grants for the first canary | `dataqna_admin`, read-only grants |
+| `SITE_URL`, `ROOT_ADMIN` | Explicit canonical HTTPS site and bootstrap grant | Same site and grant. Set `ROOT_ADMIN` empty on both to disable bootstrap grants. |
 | `SESSION_SECRET` | Existing signing value from approved secret storage | Same signing value |
-| `AUTH_BASE_URL`, `AUTH_CLIENT_ID`, `AUTH_ISSUER`, `AUTH_JWKS_URL`, `AUTH_CALLBACK_URL` | Omit OIDC settings | Existing login provider and registered callback |
+| `AUTH_BASE_URL`, `AUTH_CLIENT_ID`, `AUTH_ISSUER`, `AUTH_JWKS_URL`, `AUTH_CALLBACK_URL` | Omit OIDC settings | Set the approved issuer, login endpoint and callback for this environment explicitly |
 | `DATAQNA_TRUSTED_PROXIES` | Comma-separated CIDRs of immediate trusted proxies | Same proxy policy |
 
 Bind both origins privately behind the TLS edge. Preserve the request path,
@@ -35,20 +35,77 @@ uv sync --locked --group http --python 3.12
 PYTHONPATH=src:. uv run --no-sync gunicorn --bind 127.0.0.1:8080 --threads 8 --no-control-socket 'local_runtime.wsgi:create_app()'
 ```
 
+## Staging image
+
+A push to `staging/ghcr` in `DataTalksClub/dataqna` builds one Linux amd64
+image and runs its PostgreSQL and HTTP smoke checks before publishing to
+`ghcr.io/datatalksclub/dataqna`. The unique tag includes the full commit SHA,
+run ID and attempt. Use the digest reference from the workflow summary for
+both origins. The job uses the short-lived GitHub Actions token and the
+package access granted to this repository.
+
+On the host, use your existing private Docker network and inject runtime
+settings from your secret manager into the process environment. Start one
+container per role with that role's database login. For example, the public
+command below expects `DATABASE_URL`, `SESSION_SECRET`, `SITE_URL`,
+`ROOT_ADMIN` and `DATAQNA_TRUSTED_PROXIES` in the environment. The admin
+command uses `DATAQNA_ROLE=admin` and also passes the OIDC settings above
+with `--env NAME`. Use a database certificate and a verified TLS connection
+when connecting to a remote PostgreSQL server.
+
+```sh
+docker run --rm --name dataqna-public --label "agent.session=$DATAQNA_SESSION_ID" \
+  --network "$DATAQNA_PRIVATE_NETWORK" --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  --env DATAQNA_ROLE=public --env DATABASE_URL --env SESSION_SECRET \
+  --env SITE_URL --env ROOT_ADMIN --env DATAQNA_TRUSTED_PROXIES "$DATAQNA_IMAGE"
+```
+
+`DATAQNA_IMAGE` is the published digest reference. The private edge can
+reach each container on port 8080. Grant the admin origin controlled
+outbound access to its approved OIDC endpoints when testing login. The image
+starts one worker per origin, with up to five pooled database connections
+per worker. One public and one admin container therefore use up to ten
+runtime connections. Database role connection limits keep that ceiling
+during rolling replacement. Keep separate capacity for operator commands.
+
+To reproduce the packaging smoke check against a loaded image locally, use
+its expected OCI labels and your coordination session ID. This test creates
+an internal Docker network and a disposable PostgreSQL 16 database with
+synthetic credentials, runs both origins with read-only filesystems, and
+cleans up its containers and network.
+
+```sh
+python3 scripts/smoke_image.py "$DATAQNA_IMAGE" \
+  --source https://github.com/DataTalksClub/dataqna --revision "$DATAQNA_REVISION" \
+  --session "$DATAQNA_SESSION_ID"
+```
+
 ## Baseline and writer fence
 
 Use a dedicated PostgreSQL 16 database. Run management commands with its
-schema-owner credentials from private operator infrastructure. Grant the
-service roles only the following table and schema permissions, substituting
-their role names.
+schema-owner credentials from private operator infrastructure. The first
+canary runs with the default closed writer and SELECT grants on both logins.
+Set the connection limits with the operator responsible for role provisioning.
 
 ```sql
-GRANT USAGE ON SCHEMA dataqna TO dataqna_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON dataqna.items TO dataqna_app;
-GRANT SELECT ON dataqna.writer TO dataqna_app;
-GRANT USAGE ON SCHEMA dataqna TO dataqna_admin;
-GRANT SELECT ON dataqna.items, dataqna.writer TO dataqna_admin;
+ALTER ROLE dataqna_app CONNECTION LIMIT 5;
+ALTER ROLE dataqna_admin CONNECTION LIMIT 5;
+GRANT USAGE ON SCHEMA dataqna TO dataqna_app, dataqna_admin;
+GRANT SELECT ON dataqna.items, dataqna.writer TO dataqna_app, dataqna_admin;
 ```
+
+After canary sign-off, the only additional application grants needed for a
+writer cutover are `GRANT INSERT, UPDATE, DELETE ON dataqna.items TO dataqna_app;`.
+The writer trigger locks the control row with `FOR SHARE` under the schema
+owner's privileges. Keep the writer table read-only to both service logins
+and reserve access to the reverse journal for the operator. Provision new
+roles without privileged memberships or inherited table grants.
+
+For the first canary, use health checks, static assets and browser reads
+that leave database state untouched. Bearer-key requests can update key usage
+and some room reads can auto-close a room. Both require writer access.
 
 Run the following with `DATABASE_URL` supplied by the operator's secret store.
 The input is DynamoDB JSON Lines in export format, each line containing an
@@ -60,6 +117,11 @@ uv run --no-sync python -m local_runtime init
 uv run --no-sync python -m local_runtime copy < /private/path/fenced-snapshot.jsonl
 uv run --no-sync python -m local_runtime verify-copy < /private/path/fenced-snapshot.jsonl
 ```
+
+From the published image, replace `uv run --no-sync python` with `python`
+and override the image's default command. Join the private database network
+and pass the schema-owner `DATABASE_URL` from the process environment.
+Use Docker `-i` to stream JSON Lines for `copy` and `verify-copy`.
 
 COPY stages typed DynamoDB JSON with the original keys, GSI keys and numeric
 expiry. It preserves exact decimals, sets, binary and the distinction between

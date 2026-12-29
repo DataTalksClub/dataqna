@@ -182,6 +182,8 @@ def create_app():
         raise ValueError("SESSION_SECRET is required")
     if not os.environ.get("SITE_URL", "").strip():
         raise ValueError("SITE_URL is required")
+    if "ROOT_ADMIN" not in os.environ:
+        raise ValueError("Set ROOT_ADMIN explicitly, or set it empty to disable bootstrap grants")
     if role == "public":
         # The public origin validates local cookies and API keys only.
         if any(os.environ.get(name) for name in ("AUTH_CLIENT_ID", "AUTH_ISSUER", "AUTH_JWKS_URL")):
@@ -191,7 +193,7 @@ def create_app():
         os.environ.get("DATAQNA_TRUSTED_PROXIES", "").split(",") if part.strip()
     )
     pool = ConnectionPool(
-        os.environ["DATABASE_URL"], min_size=0, max_size=8, timeout=2,
+        os.environ["DATABASE_URL"], min_size=0, max_size=5, timeout=2,
         kwargs={"autocommit": True}, open=False,
     )
     pool.open()

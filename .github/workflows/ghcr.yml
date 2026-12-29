@@ -1,0 +1,84 @@
+name: DataQnA staging image
+
+on:
+  push:
+    branches: [staging/ghcr]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: dataqna-ghcr-staging
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'DataTalksClub/dataqna' && github.ref == 'refs/heads/staging/ghcr' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE_REPO: ghcr.io/datatalksclub/dataqna
+      IMAGE_SOURCE: https://github.com/DataTalksClub/dataqna
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build the pushed revision
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          image="$IMAGE_REPO:sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git archive HEAD | docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$IMAGE_SOURCE" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" -
+          printf 'IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+
+      - name: Verify the local image
+        shell: bash
+        run: |
+          python3 scripts/smoke_image.py "$IMAGE" \
+            --source "$IMAGE_SOURCE" --revision "$GITHUB_SHA" \
+            --session "github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Publish the verified image and record its digest
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          # Docker gets the job token on demand. The helper and its config
+          # contain no credential values, and Docker never logs in to disk.
+          with tempfile.TemporaryDirectory(prefix="dataqna-ghcr-", dir=os.environ["RUNNER_TEMP"]) as folder:
+              config = Path(folder)
+              helper = config / "docker-credential-dataqna"
+              helper.write_text(
+                  "#!/usr/bin/env python3\n"
+                  "import json, os, sys\n"
+                  "if sys.argv[1:] != ['get'] or sys.stdin.read().strip() != 'ghcr.io':\n"
+                  "    sys.exit(1)\n"
+                  "print(json.dumps({'Username': os.environ['GITHUB_ACTOR'], "
+                  "'Secret': os.environ['GHCR_TOKEN']}))\n"
+              )
+              helper.chmod(0o700)
+              (config / "config.json").write_text(json.dumps({"credHelpers": {"ghcr.io": "dataqna"}}))
+              env = dict(os.environ, DOCKER_CONFIG=folder, PATH=f"{folder}:{os.environ['PATH']}")
+              image = os.environ["IMAGE"]
+              pushed = subprocess.check_output(["docker", "push", image], text=True, env=env)
+              match = re.search(r"\bdigest: (sha256:[0-9a-f]{64})\b", pushed)
+              if not match:
+                  raise SystemExit("Docker push did not report a manifest digest")
+              ref = f"{os.environ['IMAGE_REPO']}@{match[1]}"
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(f"DataQnA staging image `{image}`\n\nPull by digest `{ref}`\n")
+              print(ref)
+          PY
