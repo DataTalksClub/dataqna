@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+src/requirements.txt
+**/__pycache__
+!local_runtime/
+!local_runtime/*.py
+!local_runtime/schema.sql

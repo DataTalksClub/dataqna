@@ -277,6 +277,8 @@ def lambda_handler(event, _context):
             return http.error_response(exc)
         return render.notice("Something went wrong", exc.message, status=exc.status)
     except Exception:
+        if store.in_transaction():
+            raise
         logging.exception("unhandled error path=%s method=%s", path, method)
         if path.startswith("/api/"):
             return http.json_response(

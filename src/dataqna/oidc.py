@@ -126,13 +126,13 @@ def complete(pending, code, state):
         return None, None
     try:
         tokens = _exchange(code, pending["verifier"])
-    except Exception:
-        _log.exception("sign-in rejected: token exchange failed")
+    except Exception as error:
+        _log.warning("sign-in rejected: token exchange failed (%s)", type(error).__name__)
         return None, None
     try:
         claims = _claims(tokens["id_token"])
-    except Exception:
-        _log.exception("sign-in rejected: id token validation failed")
+    except Exception as error:
+        _log.warning("sign-in rejected: id token validation failed (%s)", type(error).__name__)
         return None, None
     if not security.constant_time_equals(str(claims.get("nonce", "")), pending.get("nonce", "")):
         _log.warning("sign-in rejected: nonce mismatch")

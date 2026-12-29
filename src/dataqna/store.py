@@ -10,6 +10,8 @@ voted for" is one range query instead of a scan.
 """
 
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
@@ -18,10 +20,27 @@ from botocore.exceptions import ClientError
 from . import config
 
 _table = None
+_request_table = ContextVar("dataqna_request_table", default=None)
+
+
+@contextmanager
+def using_table(backend):
+    token = _request_table.set(backend)
+    try:
+        yield
+    finally:
+        _request_table.reset(token)
+
+
+def in_transaction():
+    return _request_table.get() is not None
 
 
 def table():
     global _table
+    backend = _request_table.get()
+    if backend is not None:
+        return backend
     if _table is None:
         _table = boto3.resource("dynamodb").Table(config.TABLE_NAME)
     return _table
@@ -49,6 +68,69 @@ def _conditional(func, *args, **kwargs):
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
+
+
+def _items(partition, *, prefix=None, since=None, index=False, descending=False, limit=None,
+           projection=None):
+    backend = _request_table.get()
+    if backend is not None:
+        return backend.items(partition, prefix=prefix, since=since, index=index,
+                             descending=descending, limit=limit)
+    partition_key, sort = ("GSI1PK", "GSI1SK") if index else ("PK", "SK")
+    condition = Key(partition_key).eq(partition)
+    if prefix is not None:
+        condition = condition & Key(sort).begins_with(prefix)
+    if since is not None:
+        condition = condition & Key(sort).gte(since)
+    kwargs = {"KeyConditionExpression": condition, "ScanIndexForward": not descending}
+    if index:
+        kwargs["IndexName"] = "GSI1"
+    if projection:
+        kwargs["ProjectionExpression"] = projection
+    items = []
+    while True:
+        if limit is not None:
+            kwargs["Limit"] = limit - len(items)
+        page = table().query(**kwargs)
+        items.extend(page["Items"])
+        if not page.get("LastEvaluatedKey") or (limit is not None and len(items) >= limit):
+            return items
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def _patch(key, *, fields=None, remove=(), add=None, require=False):
+    fields = fields or {}
+    add = add or {}
+    backend = _request_table.get()
+    if backend is not None:
+        return backend.patch(key, fields, remove, add, require)
+
+    names, values, clauses = {}, {}, []
+    for operation, operands, separator in (
+        ("SET", fields, " = "), ("REMOVE", dict.fromkeys(remove), ""), ("ADD", add, " "),
+    ):
+        parts = []
+        for field, value in operands.items():
+            index = len(names)
+            name, placeholder = f"#f{index}", f":v{index}"
+            names[name] = field
+            if operation == "REMOVE":
+                parts.append(name)
+            else:
+                values[placeholder] = value
+                parts.append(name + separator + placeholder)
+        if parts:
+            clauses.append(operation + " " + ", ".join(parts))
+    kwargs = {"ConditionExpression": Attr("PK").exists()} if require else {}
+    result = table().update_item(
+        Key=key,
+        UpdateExpression=" ".join(clauses),
+        ExpressionAttributeNames=names,
+        ExpressionAttributeValues=values or None,
+        ReturnValues="ALL_NEW",
+        **kwargs,
+    )
+    return result.get("Attributes")
 
 
 # --- pointers ---------------------------------------------------------------
@@ -108,34 +190,24 @@ def update_room(room_id, fields):
     caller is clearing a field, not blanking it."""
     if not fields:
         return get_room(room_id)
-    names, values, sets, removes = {}, {}, [], []
-    for index, (key, value) in enumerate(fields.items()):
-        names[f"#f{index}"] = key
-        if value is None:
-            removes.append(f"#f{index}")
-        else:
-            values[f":v{index}"] = value
-            sets.append(f"#f{index} = :v{index}")
-    parts = []
-    if sets:
-        parts.append("SET " + ", ".join(sets))
-    if removes:
-        parts.append("REMOVE " + ", ".join(removes))
-    result = table().update_item(
-        Key={"PK": _room_pk(room_id), "SK": "META"},
-        UpdateExpression=" ".join(parts),
-        ExpressionAttributeNames=names,
-        ExpressionAttributeValues=values or None,
-        ConditionExpression=Attr("PK").exists(),
-        ReturnValues="ALL_NEW",
+    return _patch(
+        {"PK": _room_pk(room_id), "SK": "META"},
+        fields={key: value for key, value in fields.items() if value is not None},
+        remove=[key for key, value in fields.items() if value is None],
+        require=True,
     )
-    return result.get("Attributes")
 
 
 def delete_room(room):
     """Remove a room and everything under its partition."""
     room_id = room["room_id"]
-    items = table().query(KeyConditionExpression=Key("PK").eq(_room_pk(room_id)))["Items"]
+    backend = _request_table.get()
+    if backend is not None:
+        backend.delete_room_items(room_id)
+        if room.get("slug"):
+            release_pointer("SLUG", room["slug"])
+        return
+    items = _items(_room_pk(room_id))
     with table().batch_writer() as batch:
         for item in items:
             batch.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
@@ -160,10 +232,7 @@ def delete_room(room):
 
 
 def rooms_for_user(email):
-    grants = table().query(
-        IndexName="GSI1",
-        KeyConditionExpression=Key("GSI1PK").eq(f"USER#{email.lower()}"),
-    )["Items"]
+    grants = _items(f"USER#{email.lower()}", index=True)
     rooms = []
     for grant in grants:
         room = get_room(grant["room_id"])
@@ -176,24 +245,12 @@ def rooms_by_state(state, limit=25, since=None):
     """Rooms in a state, newest first. `since` is an epoch cutoff on the
     moment the room entered that state — which is what "closed this week"
     means."""
-    condition = Key("GSI1PK").eq(f"STATE#{state}")
-    if since is not None:
-        condition = condition & Key("GSI1SK").gte(sort_key(since))
-    return table().query(
-        IndexName="GSI1",
-        KeyConditionExpression=condition,
-        ScanIndexForward=False,
-        Limit=limit,
-    )["Items"]
+    return _items(f"STATE#{state}", index=True, descending=True, limit=limit,
+                  since=sort_key(since) if since is not None else None)
 
 
 def bump_counter(room_id, field, delta):
-    table().update_item(
-        Key={"PK": _room_pk(room_id), "SK": "META"},
-        UpdateExpression=f"ADD #f :d",
-        ExpressionAttributeNames={"#f": field},
-        ExpressionAttributeValues={":d": delta},
-    )
+    _patch({"PK": _room_pk(room_id), "SK": "META"}, add={field: delta})
 
 
 # --- admin grants -----------------------------------------------------------
@@ -225,9 +282,7 @@ def get_admin(room_id, email):
 
 
 def list_admins(room_id):
-    items = table().query(
-        KeyConditionExpression=Key("PK").eq(_room_pk(room_id)) & Key("SK").begins_with("ADMIN#")
-    )["Items"]
+    items = _items(_room_pk(room_id), prefix="ADMIN#")
     return sorted(items, key=lambda item: item.get("email", ""))
 
 
@@ -269,33 +324,11 @@ def get_question(room_id, question_id):
 
 
 def list_questions(room_id):
-    items, kwargs = [], {}
-    while True:
-        page = table().query(
-            KeyConditionExpression=Key("PK").eq(_room_pk(room_id)) & Key("SK").begins_with("Q#"),
-            **kwargs,
-        )
-        items.extend(page["Items"])
-        if not page.get("LastEvaluatedKey"):
-            return items
-        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    return _items(_room_pk(room_id), prefix="Q#")
 
 
 def update_question(room_id, question_id, fields):
-    names, values, sets = {}, {}, []
-    for index, (key, value) in enumerate(fields.items()):
-        names[f"#f{index}"] = key
-        values[f":v{index}"] = value
-        sets.append(f"#f{index} = :v{index}")
-    result = table().update_item(
-        Key={"PK": _room_pk(room_id), "SK": f"Q#{question_id}"},
-        UpdateExpression="SET " + ", ".join(sets),
-        ExpressionAttributeNames=names,
-        ExpressionAttributeValues=values,
-        ConditionExpression=Attr("PK").exists(),
-        ReturnValues="ALL_NEW",
-    )
-    return result.get("Attributes")
+    return _patch({"PK": _room_pk(room_id), "SK": f"Q#{question_id}"}, fields=fields, require=True)
 
 
 def delete_question(room_id, question_id):
@@ -318,11 +351,7 @@ def add_vote(room_id, question_id, participant, ttl=None):
         item["ttl"] = ttl
     if not _conditional(table().put_item, Item=item, ConditionExpression="attribute_not_exists(SK)"):
         return False
-    table().update_item(
-        Key={"PK": _room_pk(room_id), "SK": f"Q#{question_id}"},
-        UpdateExpression="ADD score :one",
-        ExpressionAttributeValues={":one": 1},
-    )
+    _patch({"PK": _room_pk(room_id), "SK": f"Q#{question_id}"}, add={"score": 1})
     return True
 
 
@@ -334,22 +363,14 @@ def remove_vote(room_id, question_id, participant):
     )
     if not removed:
         return False
-    table().update_item(
-        Key={"PK": _room_pk(room_id), "SK": f"Q#{question_id}"},
-        UpdateExpression="ADD score :minus",
-        ExpressionAttributeValues={":minus": -1},
-    )
+    _patch({"PK": _room_pk(room_id), "SK": f"Q#{question_id}"}, add={"score": -1})
     return True
 
 
 def votes_for_participant(room_id, participant):
     if not participant:
         return set()
-    items = table().query(
-        KeyConditionExpression=Key("PK").eq(_room_pk(room_id))
-        & Key("SK").begins_with(f"V#{participant}#"),
-        ProjectionExpression="question_id",
-    )["Items"]
+    items = _items(_room_pk(room_id), prefix=f"V#{participant}#", projection="question_id")
     return {item["question_id"] for item in items}
 
 
@@ -433,9 +454,7 @@ def create_cohost_invite(invite):
 
 
 def list_cohost_invites(room_id):
-    items = table().query(
-        KeyConditionExpression=Key("PK").eq(_room_pk(room_id)) & Key("SK").begins_with("COHOST#")
-    )["Items"]
+    items = _items(_room_pk(room_id), prefix="COHOST#")
     return sorted(items, key=lambda item: item.get("created_at", 0), reverse=True)
 
 
@@ -498,11 +517,7 @@ def get_api_key(key_hash):
 
 
 def list_api_keys(email):
-    items = table().query(
-        IndexName="GSI1",
-        KeyConditionExpression=Key("GSI1PK").eq(f"USER#{email.lower()}")
-        & Key("GSI1SK").begins_with("KEY#"),
-    )["Items"]
+    items = _items(f"USER#{email.lower()}", prefix="KEY#", index=True)
     return sorted(items, key=lambda item: item.get("created_at", 0), reverse=True)
 
 
@@ -511,11 +526,7 @@ def delete_api_key(key_hash):
 
 
 def touch_api_key(key_hash):
-    table().update_item(
-        Key={"PK": f"KEY#{key_hash}", "SK": "META"},
-        UpdateExpression="SET last_used_at = :t",
-        ExpressionAttributeValues={":t": now()},
-    )
+    _patch({"PK": f"KEY#{key_hash}", "SK": "META"}, fields={"last_used_at": now()})
 
 
 # --- rate limiting ----------------------------------------------------------
@@ -524,6 +535,9 @@ def touch_api_key(key_hash):
 def rate_allow(scope, window_seconds, limit):
     """Fixed-window counter. Returns False once the window's limit is spent."""
     window = now() // window_seconds
+    backend = _request_table.get()
+    if backend is not None:
+        return backend.rate_allow(scope, window, (window + 2) * window_seconds, limit)
     try:
         result = table().update_item(
             Key={"PK": f"RATE#{scope}", "SK": str(window)},
@@ -548,7 +562,7 @@ def rate_allow(scope, window_seconds, limit):
 
 
 def claim_idempotency(email, key, room_id, ttl_seconds=86400):
-    scope = f"IDEM#{email.lower()}#{key}"
+    scope = _idempotency_pk(email, key)
     if _conditional(
         table().put_item,
         Item={
@@ -563,3 +577,11 @@ def claim_idempotency(email, key, room_id, ttl_seconds=86400):
         return None
     existing = table().get_item(Key={"PK": scope, "SK": "META"}).get("Item")
     return existing.get("room_id") if existing else None
+
+
+def _idempotency_pk(email, key):
+    return f"IDEM#{email.lower()}#{key}"
+
+
+def complete_idempotency(email, key, room_id):
+    _patch({"PK": _idempotency_pk(email, key), "SK": "META"}, fields={"room_id": room_id})

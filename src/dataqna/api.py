@@ -236,11 +236,7 @@ def _create_room(event, identity):
 
     room = rooms.create(payload, identity.email)
     if idempotency_key:
-        store.table().update_item(
-            Key={"PK": f"IDEM#{identity.email}#{idempotency_key}", "SK": "META"},
-            UpdateExpression="SET room_id = :r",
-            ExpressionAttributeValues={":r": room["room_id"]},
-        )
+        store.complete_idempotency(identity.email, idempotency_key, room["room_id"])
     return http.json_response(201, rooms.admin_view(room))
 
 

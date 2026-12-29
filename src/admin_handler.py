@@ -8,7 +8,7 @@ traffic cannot throttle the host's own access mid-event.
 import logging
 import urllib.parse
 
-from dataqna import config, http, oidc, render, rooms, security, store
+from dataqna import config, http, oidc, render, security, store
 from dataqna.http import HttpError
 
 logging.getLogger().setLevel(logging.INFO)
@@ -73,7 +73,9 @@ def _logout():
 
 
 def _present(event, room_id, email):
-    room = rooms.load(room_id)
+    # The presentation page needs the room metadata and grant only. The
+    # public API applies lifecycle transitions when it loads the questions.
+    room = store.resolve_room(room_id)
     if not room:
         return render.notice("Room not found", "This room no longer exists.", status=404)
     if not (store.is_admin(room["room_id"], email) if email else _cohost_of(event, room["room_id"])):
@@ -134,5 +136,7 @@ def lambda_handler(event, _context):
     except HttpError as exc:
         return render.notice("Something went wrong", exc.message, status=exc.status)
     except Exception:
+        if store.in_transaction():
+            raise
         logging.exception("unhandled admin error path=%s", path)
         return render.notice("Something went wrong", "Please try again.", status=500)
