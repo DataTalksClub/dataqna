@@ -14,4 +14,4 @@ COPY local_runtime ./local_runtime
 ENV PATH="/opt/venv/bin:$PATH" PYTHONPATH="/app/src:/app" PYTHONUNBUFFERED=1
 USER 65532:65532
 EXPOSE 8080
-CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--worker-class", "gthread", "--threads", "8", "local_runtime.wsgi:create_app()"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--worker-class", "gthread", "--threads", "8", "--no-control-socket", "local_runtime.wsgi:create_app()"]

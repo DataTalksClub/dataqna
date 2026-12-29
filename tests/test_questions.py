@@ -201,3 +201,15 @@ def test_author_cannot_edit_someone_elses_question(table):
     question = questions.submit(room, {"text": "Q"}, "p1")
     stored = store.get_question(room["room_id"], question["question_id"])
     assert not questions.can_author_edit(stored, "p2")
+
+
+def test_question_validator_tracks_viewer_and_room_state(table):
+    room = make_room()
+    questions.submit(room, {"text": "Synthetic cache fixture"}, "author")
+    _, _, authors_tag = questions.collect(room, participant="author")
+    _, _, readers_tag = questions.collect(room, participant="reader")
+    _, _, reread_tag = questions.collect(room, participant="reader")
+    closed_room = rooms.transition(room, "closed")
+    _, _, closed_tag = questions.collect(closed_room, participant="reader")
+    assert readers_tag == reread_tag
+    assert len({authors_tag, readers_tag, closed_tag}) == 3

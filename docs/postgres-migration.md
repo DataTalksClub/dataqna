@@ -32,7 +32,7 @@ origins on the same host. The Dockerfile uses the same WSGI factory on port
 
 ```sh
 uv sync --locked --group http --python 3.12
-PYTHONPATH=src:. uv run --no-sync gunicorn --bind 127.0.0.1:8080 --threads 8 'local_runtime.wsgi:create_app()'
+PYTHONPATH=src:. uv run --no-sync gunicorn --bind 127.0.0.1:8080 --threads 8 --no-control-socket 'local_runtime.wsgi:create_app()'
 ```
 
 ## Baseline and writer fence
@@ -128,6 +128,29 @@ the external OIDC token endpoint and claims validation. The existing OIDC
 unit tests cover token validation behavior.
 
 ```sh
-DATAQNA_TEST_POSTGRES=1 DATAQNA_TEST_SESSION=<coordination-session-id> \
+DATAQNA_TEST_POSTGRES=1 DATAQNA_TEST_SESSION=your-session-id \
   uv run --locked --group http --python 3.12 pytest tests/test_postgres_http.py
 ```
+
+## Bounded synthetic load
+
+With the same disposable database fixture, run the load rehearsal against
+two separate loopback Gunicorn processes. Four clients interleave audience
+pages, question polls, allow/deny presentation views, static and QR reads,
+votes on one shared question, and question submissions. The test stops at
+120 HTTP attempts including setup, health and verification. It verifies
+durable question and vote counts and checks that a question ETag from one
+viewer cannot return 304 for a different viewer representation.
+
+```sh
+DATAQNA_TEST_POSTGRES=1 DATAQNA_TEST_LOAD=1 DATAQNA_TEST_SESSION=your-session-id \
+  uv run --locked --group http --python 3.12 pytest -q -s tests/test_postgres_http.py \
+  -k bounded_synthetic_load
+```
+
+The report shows elapsed time and nearest-rank p50, p95 and p99 for the
+concurrent phase, including expected auth and route denials. Setup and
+verification count against the request cap. This small, local fixture checks
+behavior under overlapping requests. Production traffic, edge TLS and caching,
+upstream login outages, network latency and capacity remain separate validation
+gates.

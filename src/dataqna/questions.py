@@ -3,7 +3,7 @@
 import hashlib
 
 from . import config, ids, rooms, store
-from .http import HttpError
+from .http import HttpError, dumps
 
 STATUSES = ("visible", "answered", "deleted")
 PUBLIC_STATUSES = ("visible", "answered")
@@ -159,14 +159,12 @@ def serialize(question, *, participant=None, voted=False, is_admin=False, now=No
     return view
 
 
-def etag(items):
-    digest = hashlib.sha256()
-    for item in items:
-        digest.update(
-            f"{item['question_id']}:{item.get('score')}:{item.get('status')}:"
-            f"{item.get('pinned')}:{item.get('text')}".encode()
-        )
-    return f'W/"{digest.hexdigest()[:20]}"'
+def etag(items, state):
+    # A conditional response must describe this viewer's representation.
+    # Votes and editability can differ even when the shared question scores
+    # and text match.
+    body = dumps([state, items])
+    return f'W/"{hashlib.sha256(body.encode()).hexdigest()[:20]}"'
 
 
 def collect(room, *, participant=None, is_admin=False, sort=None, statuses=None):
@@ -200,4 +198,4 @@ def collect(room, *, participant=None, is_admin=False, sort=None, statuses=None)
         "visible": sum(1 for q in visible if q.get("status") == "visible"),
         "answered": sum(1 for q in visible if q.get("status") == "answered"),
     }
-    return items, counts, etag(ordered)
+    return items, counts, etag(items, room.get("state"))

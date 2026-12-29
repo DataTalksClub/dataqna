@@ -20,7 +20,7 @@ from .postgres import PostgresTable
 
 LOG = logging.getLogger(__name__)
 MAX_BODY = 10 * 1024 * 1024
-RETRIES = 4
+RETRIES = 6
 
 
 def _route(path, method, role):
@@ -97,10 +97,11 @@ def _emit(start_response, result, public_cacheable, head):
         headers["cache-control"] = "no-store"
     body = result.get("body", "")
     body = base64.b64decode(body) if result.get("isBase64Encoded") else body.encode("utf-8")
-    headers["content-length"] = str(len(body))
+    if status not in (204, 304):
+        headers["content-length"] = str(len(body))
     wire_headers = list(headers.items()) + [("Set-Cookie", cookie) for cookie in cookies]
     start_response(f"{status} {HTTPStatus(status).phrase}", wire_headers)
-    return [b"" if head else body]
+    return [b"" if head or status in (204, 304) else body]
 
 
 def _unavailable():
@@ -124,7 +125,7 @@ def _dispatch(pool, handler, event, *, read_only):
         except (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected):
             if attempt + 1 == RETRIES:
                 return _unavailable()
-            time.sleep(random.uniform(0, 0.01 * (2 ** attempt)))
+            time.sleep(random.uniform(0, min(0.1, 0.01 * (2 ** attempt))))
         except (psycopg.OperationalError, PoolTimeout):
             return _unavailable()
         except Exception as error:

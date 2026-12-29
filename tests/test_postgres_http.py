@@ -1,9 +1,11 @@
 """Opt-in local PostgreSQL, HTTP and DynamoDB reverse-replay rehearsals."""
 
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal
 import json
+from math import ceil
 import os
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
@@ -384,51 +386,35 @@ def test_closing_fence_drains_prior_writers(database):
     assert len(migration.rollback_plan(owner, 1)) == 1
 
 
-@pytest.mark.parametrize("role, path, status", [("public", "/", 200), ("admin", "/admin", 302)])
-def test_gunicorn_factory(database, role, path, status):
+@contextmanager
+def _gunicorn_origin(role, dsn, secret, *, threads=2):
     from psycopg.conninfo import make_conninfo
 
-    _, dsn = database
     env = dict(os.environ, DATAQNA_ROLE=role, SITE_URL="https://qna.example.invalid",
-               SESSION_SECRET=token_urlsafe(32), ROOT_ADMIN=OWNER, PYTHONPATH="src:.")
+               SESSION_SECRET=secret, ROOT_ADMIN=OWNER, PYTHONPATH="src:.")
     if role == "admin":
         dsn = make_conninfo(dsn, user="dataqna_admin")
+        env.update(AUTH_BASE_URL="https://auth.example.invalid", AUTH_CLIENT_ID="fixture",
+                   AUTH_ISSUER="https://issuer.example.invalid",
+                   AUTH_JWKS_URL="https://issuer.example.invalid/.well-known/jwks.json")
     else:
         for name in ("AUTH_CLIENT_ID", "AUTH_ISSUER", "AUTH_JWKS_URL"):
             env.pop(name, None)
+    env.pop("GUNICORN_CMD_ARGS", None)
     env["DATABASE_URL"] = dsn
     with socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         fd = listener.fileno()
         process = subprocess.Popen(
-            [sys.executable, "-m", "gunicorn", "--bind", f"fd://{fd}", "--threads", "2",
+            [sys.executable, "-m", "gunicorn", "--bind", f"fd://{fd}", "--threads", str(threads),
+             "--no-control-socket", "--worker-tmp-dir", "/tmp", "--graceful-timeout", "2",
              "local_runtime.wsgi:create_app()"],
             cwd=ROOT, env=env, pass_fds=(fd,), stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         try:
-            with requests.Session() as session:
-                session.trust_env = False
-                deadline = time.monotonic() + 10
-                while process.poll() is None and time.monotonic() < deadline:
-                    try:
-                        health = session.get(f"http://127.0.0.1:{port}/health", timeout=1)
-                        if health.status_code == 200:
-                            break
-                    except requests.RequestException:
-                        pass
-                    time.sleep(0.1)
-                else:
-                    pytest.fail("Gunicorn origin did not report healthy")
-                response = session.get(f"http://127.0.0.1:{port}{path}", timeout=5,
-                                       allow_redirects=False)
-                assert response.status_code == status
-                assert response.headers["Cache-Control"] == "no-store"
-                if role == "public":
-                    response = session.post(f"http://127.0.0.1:{port}/api/v1/rooms",
-                                            json={"title": "Anonymous fixture"}, timeout=5)
-                    assert response.status_code == 401
+            yield f"http://127.0.0.1:{port}"
         finally:
             process.terminate()
             try:
@@ -436,3 +422,185 @@ def test_gunicorn_factory(database, role, path, status):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def _await_health(probe):
+    for _ in range(10):
+        try:
+            if probe().status_code == 200:
+                return
+        except requests.RequestException:
+            pass
+        time.sleep(0.1)
+    pytest.fail("Gunicorn origin did not report healthy")
+
+
+@pytest.mark.parametrize("role, path, status", [("public", "/", 200), ("admin", "/admin", 302)])
+def test_gunicorn_factory(database, role, path, status):
+    _, dsn = database
+    with _gunicorn_origin(role, dsn, token_urlsafe(32)) as origin, requests.Session() as session:
+        session.trust_env = False
+        _await_health(lambda: session.get(f"{origin}/health", timeout=1))
+        response = session.get(f"{origin}{path}", timeout=5, allow_redirects=False)
+        assert response.status_code == status
+        assert response.headers["Cache-Control"] == "no-store"
+        if role == "public":
+            response = session.post(f"{origin}/api/v1/rooms",
+                                    json={"title": "Anonymous fixture"}, timeout=5)
+            assert response.status_code == 401
+
+
+def _latency(samples):
+    ordered = sorted(samples)
+    return {f"p{p}_ms": round(ordered[ceil(len(ordered) * p / 100) - 1] * 1000, 2)
+            for p in (50, 95, 99)}
+
+
+@pytest.mark.skipif(os.environ.get("DATAQNA_TEST_LOAD") != "1", reason="opt-in bounded load")
+def test_bounded_synthetic_load(database, monkeypatch):
+    from local_runtime import migration
+    from local_runtime.postgres import PostgresTable
+
+    clients, rounds, request_cap = 4, 2, 120
+    owner, dsn = database
+    migration.set_writer(owner, True)
+    secret = token_urlsafe(32)
+    monkeypatch.setattr(security, "_secret_cache", secret.encode())
+    host = _cookies(OWNER)
+    anchor_cookie = {config.PARTICIPANT_COOKIE: security.new_participant_token()}
+    attempted = 0
+    lock = threading.Lock()
+    results = defaultdict(list)
+    status_counts = Counter()
+    start = threading.Barrier(clients + 1)
+
+    def send(session, origin, method, path, *, route=None, status=200, cache="no-store", **kwargs):
+        nonlocal attempted
+        with lock:
+            if attempted >= request_cap:
+                raise RuntimeError("Synthetic request budget exhausted")
+            attempted += 1
+        cookies = kwargs.pop("cookies", None)
+        if cookies:
+            kwargs["headers"] = {
+                **kwargs.get("headers", {}),
+                "Cookie": "; ".join(f"{name}={value}" for name, value in cookies.items()),
+            }
+        before = time.perf_counter()
+        response = session.request(method, origin + path, allow_redirects=False, timeout=3, **kwargs)
+        elapsed = time.perf_counter() - before
+        if status is not None:
+            assert response.status_code == status, (route, response.status_code)
+            assert response.headers["Cache-Control"].startswith(cache)
+        if route:
+            with lock:
+                results[route].append(elapsed)
+                status_counts[response.status_code] += 1
+        return response
+
+    def question_view(response, question_id):
+        return next(item for item in response.json()["items"] if item["question_id"] == question_id)
+
+    with (
+        _gunicorn_origin("public", dsn, secret, threads=clients) as public,
+        _gunicorn_origin("admin", dsn, secret, threads=clients) as admin,
+        requests.Session() as setup,
+    ):
+        setup.trust_env = False
+        for origin in (public, admin):
+            _await_health(lambda: send(setup, origin, "GET", "/health", status=None))
+
+        created = send(setup, public, "POST", "/api/v1/rooms", status=201, cookies=host,
+                       json={"title": "Synthetic load room", "state": "open"})
+        room_id, slug = created.json()["room_id"], created.json()["slug"]
+        questions = f"/api/v1/rooms/{room_id}/questions"
+        presentation = f"/admin/rooms/{room_id}/present"
+        anchor = send(setup, public, "POST", questions, status=201, cookies=anchor_cookie,
+                      json={"text": "Shared synthetic voting fixture"}).json()["question_id"]
+        vote = f"{questions}/{anchor}/vote"
+        refused = send(setup, admin, "GET", presentation, status=302)
+        assert refused.headers["Location"].startswith("/auth/login")
+        send(setup, public, "GET", questions, status=401,
+             headers={"Authorization": "Bearer synthetic-invalid"})
+
+        def client(index):
+            is_host = index == 0
+            identity = host if is_host else _cookies(OTHER)
+            participant = {config.PARTICIPANT_COOKIE: security.new_participant_token()}
+            with requests.Session() as session:
+                session.trust_env = False
+                start.wait(timeout=5)
+                for _ in range(rounds):
+                    room = send(session, public, "GET", f"/r/{slug}", route="public.room",
+                                cookies={**identity, **participant})
+                    assert (presentation in room.text) == is_host
+                    cast = send(session, public, "POST", vote, route="public.vote_add",
+                                cookies=participant).json()
+                    assert cast["voted"] and 2 <= cast["score"] <= clients + 1
+                    listing = send(session, public, "GET", questions, route="public.questions",
+                                   cookies=participant)
+                    assert question_view(listing, anchor)["voted"] is True
+                    send(session, admin, "GET", presentation, cookies=identity,
+                         route="admin.present", status=200 if is_host else 403)
+                    asset = send(session, public, "GET", "/assets/app.css", route="public.asset",
+                                 cache="public,")
+                    assert "Set-Cookie" not in asset.headers
+                    qr = send(session, public, "GET", f"/r/{slug}/qr.svg", route="public.qr",
+                              cache="public,")
+                    assert qr.headers["Content-Type"] == "image/svg+xml"
+                    assert "Set-Cookie" not in qr.headers
+                    withdrew = send(session, public, "DELETE", vote, route="public.vote_remove",
+                                    cookies=participant).json()
+                    assert not withdrew["voted"] and 1 <= withdrew["score"] <= clients
+                    listing = send(session, public, "GET", questions, route="public.questions",
+                                   cookies=participant)
+                    assert question_view(listing, anchor)["voted"] is False
+                    if index % 2:
+                        send(session, public, "GET", presentation, route="public.wrong_origin", status=404)
+                    else:
+                        send(session, admin, "GET", questions, route="admin.wrong_origin", status=404)
+                asked = send(session, public, "POST", questions, route="public.ask", status=201,
+                             json={"text": f"Synthetic concurrent question {index}"}, cookies=participant)
+                return asked.json()["question_id"], participant
+
+        with ThreadPoolExecutor(max_workers=clients) as executor:
+            workers = [executor.submit(client, index) for index in range(clients)]
+            before = time.perf_counter()
+            start.wait(timeout=5)
+            posted = [worker.result(timeout=30) for worker in workers]
+            elapsed = time.perf_counter() - before
+
+        anchored = send(setup, public, "GET", questions, cookies=anchor_cookie)
+        assert anchored.json()["counts"]["visible"] == clients + 1
+        assert {item["question_id"] for item in anchored.json()["items"]} == {
+            anchor, *(question_id for question_id, _ in posted)
+        }
+        assert question_view(anchored, anchor)["score"] == 1
+        assert question_view(anchored, anchor)["voted"] is True
+        validator = {"If-None-Match": anchored.headers["ETag"]}
+        same = send(setup, public, "GET", questions, cookies=anchor_cookie,
+                    headers=validator, status=304)
+        assert not same.content and "Content-Length" not in same.headers
+        other = send(setup, public, "GET", questions, cookies=posted[0][1])
+        assert question_view(other, anchor)["voted"] is False
+        assert other.headers["ETag"] != validator["If-None-Match"]
+        other_conditional = send(setup, public, "GET", questions, cookies=posted[0][1],
+                                 headers=validator)
+        assert other_conditional.headers["ETag"] == other.headers["ETag"]
+
+    persisted = PostgresTable(owner)
+    room = persisted.get_item(Key={"PK": f"ROOM#{room_id}", "SK": "META"})["Item"]
+    assert room["q_total"] == clients + 1
+    assert persisted.get_item(Key={
+        "PK": f"ROOM#{room_id}", "SK": f"Q#{anchor}",
+    })["Item"]["score"] == 1
+    samples = [seconds for route_samples in results.values() for seconds in route_samples]
+    assert len(samples) == clients * (rounds * 9 + 1)
+    print(json.dumps({
+        "clients": clients, "rounds": rounds, "request_cap": request_cap,
+        "requests_including_setup_and_verification": attempted,
+        "measured_requests": len(samples), "elapsed_seconds": round(elapsed, 3),
+        "latency": _latency(samples), "statuses": dict(sorted(status_counts.items())),
+        "routes": {route: {"requests": len(times), **_latency(times)}
+                   for route, times in sorted(results.items())},
+    }, sort_keys=True))
